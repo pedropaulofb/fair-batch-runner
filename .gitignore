@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local FAIR Batch Runner outputs and F-UJI credentials
+/results/
+/.fuji-users.py
