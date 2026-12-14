@@ -178,6 +178,36 @@ The UTF-8 CSV contains one row per source file, including repeated assessments o
 
 The exporter preserves the original JSON, which contains detailed evidence, test requirements, diagnostics, and harvested metadata. Unusable files are named on standard error and other valid files are still exported. Exit code `0` means all discovered files were exported, `1` means one or more could not be exported, and `2` means an input, output, or command-line error. If no usable results are found, no CSV is created. Existing CSV files are never overwritten.
 
+## Export existing FAIR-Checker results to CSV
+
+Like the F-UJI exporter, the FAIR-Checker exporter runs offline. It finds `fair-checker.jsonld` files recursively under `--input` and writes one UTF-8 CSV row per file, including repeated assessments of the same resource. Choose a new CSV path. The original JSON-LD files remain unchanged.
+
+```bash
+python export_fair_checker_csv.py --input results/checker-batch --output fair-checker-results.csv
+```
+
+For a directory containing results from both tools, export them separately. Their tests and scoring structures differ.
+
+```bash
+python export_fuji_csv.py --input results/combined-batch --output fuji-results.csv
+python export_fair_checker_csv.py --input results/combined-batch --output fair-checker-results.csv
+```
+
+### Supported results and columns
+
+- The exporter reads the expanded JSON-LD node arrays produced by FAIR-Checker. It supports `ftr:TestResult` and verified legacy `dqv:QualityMeasurement` nodes with a per-test `dqv:isMeasurementOf` IRI. Aggregate DQV nodes are excluded. Compact JSON-LD, `@graph` wrappers, and files mixing FTR and DQV individual test results are outside this exporter's format. [FTR result template](https://github.com/IFB-ElixirFr/FAIR-checker/blob/25d7942ff577fca51e7dcacd7f0ee0a92a49a80e/metrics/util.py#L995-L1019) · [Legacy per-test and aggregate templates](https://github.com/IFB-ElixirFr/FAIR-checker/blob/v1.3.4/metrics/util.py)
+- Each row records the relative source path, assessment target, test counts, and the earliest and latest reported test-generation timestamps. These timestamps describe the test results. A range is left blank when timestamps are invalid or combine offset-aware and offset-free values. Explicit `schema:softwareVersion` on result nodes and `dcat:version` on test descriptions are preserved when supplied.
+- Tests are aligned by their full IRIs. The public FAIR-Checker namespace uses names such as `test.F1A.score` and `test.F1A.completion`. Other IRIs, including legacy dimension IRIs, use `test.iri:<full IRI>.<field>`. Every test has an `.iri` column. The union of tests in the usable input files determines which test columns appear.
+- Per-test columns preserve the reported score and completion separately, result identifiers, generation timestamps, attribution, execution activities, references, and any available test descriptions, titles, FAIR principle links, and landing pages. Scores remain available when descriptions are absent. Missing fields are blank. A field with multiple distinct values contains a JSON array of expanded value or reference objects, preserving distinctions such as language and datatype. Files with conflicting targets or duplicate test results are reported as unusable.
+
+### Derived scores
+
+The `derived.*` columns are calculated by the exporter. `derived.test_count` counts the extracted tests. `derived.scored_test_count` counts tests with a single numerical score. `derived.FAIR.score_earned` sums those scores, including zero scores. Missing, non-numeric, and ambiguous multivalued scores contribute nothing to the count or sum. Their reported values remain in the test columns when present.
+
+For the registered tests verified against upstream FAIR-Checker, the scale is 0, 1, or 2. A group has a maximum and percentage when every numerical score included in that group uses the verified scale. The maximum is twice the number of included scores, and the percentage is the sum divided by that maximum, multiplied by 100. Principle-level columns use verified FAIR-Checker test mappings and explicit links to FAIR principle terms. Tests with conflicting mappings contribute to the overall sum only. A test explicitly linked to multiple principles can contribute to each applicable principle, while it counts once overall. Percentages based on different sets of tests may differ in coverage, and the derived values carry no claim of equivalence to official FAIR-Checker summaries or F-UJI scores. [Upstream score enum](https://github.com/IFB-ElixirFr/FAIR-checker/blob/25d7942ff577fca51e7dcacd7f0ee0a92a49a80e/metrics/Evaluation.py#L19-L24) · [Registered tests](https://github.com/IFB-ElixirFr/FAIR-checker/blob/25d7942ff577fca51e7dcacd7f0ee0a92a49a80e/metrics/FAIRMetricsFactory.py) · [Legacy score enum](https://github.com/IFB-ElixirFr/FAIR-checker/blob/v1.3.4/metrics/Evaluation.py)
+
+The exporter reports unusable files on standard error and continues with usable files. Exit code `0` means all discovered files were exported, `1` means at least one file was unusable, and `2` means an input, output, or command-line error. If there are no usable files, no CSV is created. Existing output files are never overwritten.
+
 ## Run the tests
 
 ```bash
