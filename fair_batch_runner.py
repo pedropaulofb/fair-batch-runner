@@ -1,4 +1,4 @@
-"""Run three FAIR assessments for each dataset URL and save the native responses."""
+"""Run selected FAIR assessments for each dataset URL and save the native responses."""
 
 import argparse
 import base64
@@ -122,15 +122,50 @@ def assess_fair_checker(url, timeout):
     base = api_base("FAIR_CHECKER_API_URL")
     query = urlencode({"url": url})
     content, result = request_json(f"{base}/check/metrics_all?{query}", timeout)
-    measurement = "http://www.w3.org/ns/dqv#QualityMeasurement"
-    if not isinstance(result, list) or not any(
-        isinstance(node, dict)
-        and isinstance(node.get("@type"), list)
-        and measurement in node["@type"]
-        for node in result
+    if (
+        not isinstance(result, list)
+        or not all(isinstance(node, dict) for node in result)
+        or not any(is_fair_checker_result(node) for node in result)
     ):
-        raise AssessmentError("response did not contain FAIR-Checker JSON-LD measurements")
+        raise AssessmentError("response did not contain FAIR-Checker JSON-LD test results or quality measurements")
     return content
+
+
+def is_fair_checker_result(node):
+    """Recognize result nodes in the expanded JSON-LD graph returned by FAIR-Checker."""
+    if not isinstance(node.get("@id"), str) or not node["@id"]:
+        return False
+    types = node.get("@type")
+    if not isinstance(types, list):
+        return False
+
+    def has_value(predicate, key, kinds):
+        values = node.get(predicate)
+        return isinstance(values, list) and any(
+            isinstance(value, dict)
+            and isinstance(value.get(key), kinds)
+            and value[key] != ""
+            for value in values
+        )
+
+    ftr = "https://w3id.org/ftr#"
+    dqv = "http://www.w3.org/ns/dqv#"
+    prov_value = "http://www.w3.org/ns/prov#value"
+    literals = (str, int, float, bool)
+    if ftr + "TestResult" in types:
+        return (
+            has_value(ftr + "assessmentTarget", "@id", str)
+            and has_value(ftr + "outputFromTest", "@id", str)
+            and (
+                has_value(prov_value, "@value", literals)
+                or has_value(ftr + "completion", "@value", literals)
+            )
+        )
+    return (
+        dqv + "QualityMeasurement" in types
+        and has_value(dqv + "computedOn", "@id", str)
+        and (has_value(dqv + "value", "@value", literals) or has_value(prov_value, "@value", literals))
+    )
 
 
 def assess_fair_enough(url, timeout):
@@ -162,15 +197,17 @@ def save_result(path, content):
         temporary.unlink(missing_ok=True)
 
 
-def run_batch(entries, output, timeout):
+ASSESSORS = {
+    "fuji": ("fuji.json", assess_fuji),
+    "fair-checker": ("fair-checker.jsonld", assess_fair_checker),
+    "fair-enough": ("fair-enough.json", assess_fair_enough),
+}
+
+
+def run_batch(entries, output, timeout, tools=tuple(ASSESSORS)):
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise OSError(f"output directory is not empty: {output}")
-    tools = (
-        ("fuji", "fuji.json", assess_fuji),
-        ("fair-checker", "fair-checker.jsonld", assess_fair_checker),
-        ("fair-enough", "fair-enough.json", assess_fair_enough),
-    )
     failures = 0
     with (output / "datasets.tsv").open("x", encoding="utf-8", newline="") as manifest:
         mapping = csv.writer(manifest, delimiter="\t", lineterminator="\n")
@@ -182,7 +219,8 @@ def run_batch(entries, output, timeout):
             directory.mkdir()
             mapping.writerow((name, line_number, url))
             manifest.flush()
-            for tool, filename, assess in tools:
+            for tool in tools:
+                filename, assess = ASSESSORS[tool]
                 try:
                     http_url(url)
                     save_result(directory / filename, assess(url, timeout))
@@ -202,6 +240,12 @@ def main(argv=None):
     parser.add_argument(
         "--timeout", type=float, default=180, help="HTTP socket timeout in seconds (default: 180)"
     )
+    parser.add_argument(
+        "--tools",
+        nargs="+",
+        choices=tuple(ASSESSORS),
+        help="assessment services to run, in order (default: all three; duplicates run once)",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
@@ -211,7 +255,8 @@ def main(argv=None):
             entries = [(number, url) for number, line in enumerate(source, 1) if (url := line.strip())]
         if not entries:
             parser.error("input file contains no dataset URLs")
-        return run_batch(entries, args.output, args.timeout)
+        tools = tuple(dict.fromkeys(args.tools or ASSESSORS))
+        return run_batch(entries, args.output, args.timeout, tools)
     except (OSError, UnicodeError) as exc:
         print(f"Batch could not run: {exc}", file=sys.stderr)
         return 2

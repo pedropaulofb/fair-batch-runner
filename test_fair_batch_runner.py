@@ -67,6 +67,20 @@ def reply(body, status=200):
     return response
 
 
+def ftr_graph(url):
+    ftr = "https://w3id.org/ftr#"
+    return [
+        {"@id": "_:activity", "@type": [ftr + "TestExecutionActivity"]},
+        {
+            "@id": "https://checker.example/eval/result",
+            "@type": [ftr + "TestResult"],
+            ftr + "assessmentTarget": [{"@id": url}],
+            ftr + "outputFromTest": [{"@id": "https://checker.example/test/F1A"}],
+            "http://www.w3.org/ns/prov#value": [{"@value": 0, "@type": "http://www.w3.org/2001/XMLSchema#integer"}],
+        },
+    ]
+
+
 class BatchTests(unittest.TestCase):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -225,9 +239,70 @@ class BatchTests(unittest.TestCase):
         self.open.assert_called_once()
 
     def test_checker_rejects_json_without_a_measurement(self):
-        self.open.return_value = reply(b'[{"message":"failed"}]')
-        with self.assertRaisesRegex(runner.AssessmentError, "JSON-LD measurements"):
-            runner.assess_fair_checker(FIRST, 180)
+        unrelated = [
+            [],
+            [*ftr_graph(FIRST), "invalid node"],
+            {"error": "https://w3id.org/ftr#TestResult"},
+            [{"message": "http://www.w3.org/ns/dqv#QualityMeasurement"}],
+            [{"@id": "urn:fake", "@type": ["https://w3id.org/ftr#TestResult"]}],
+            [{"@id": "urn:fake", "@type": ["http://www.w3.org/ns/dqv#QualityMeasurement"]}],
+            [{"@id": "urn:fake", "@type": ["https://w3id.org/ftr#TestResult"],
+              "https://w3id.org/ftr#assessmentTarget": [FIRST],
+              "https://w3id.org/ftr#outputFromTest": [{"@id": "urn:metric"}],
+              "http://www.w3.org/ns/prov#value": [{"@value": 0}]}],
+        ]
+        for data in unrelated:
+            with self.subTest(data=data):
+                self.open.return_value = reply(json.dumps(data).encode("utf-8"))
+                with self.assertRaisesRegex(runner.AssessmentError, "JSON-LD test results or quality measurements"):
+                    runner.assess_fair_checker(FIRST, 180)
+
+    def test_checker_accepts_upstream_test_result_and_preserves_its_bytes(self):
+        self.input.write_text(FIRST, encoding="utf-8")
+        payload = (json.dumps(ftr_graph(FIRST), indent=2) + "\n").encode("utf-8")
+        self.open.return_value = reply(payload)
+
+        self.assertEqual(self.run_cli(extra=("--tools", "fair-checker")), 0)
+        directory = self.output / self.manifest()[0]["directory"]
+        self.assertEqual((directory / "fair-checker.jsonld").read_bytes(), payload)
+        self.open.assert_called_once()
+
+    def test_selecting_only_fuji_requires_no_other_configuration(self):
+        self.input.write_text(f"{FIRST}\n{SECOND}\n", encoding="utf-8")
+        del os.environ["FAIR_CHECKER_API_URL"]
+        del os.environ["FAIR_ENOUGH_API_URL"]
+        self.open.side_effect = self.respond
+
+        self.assertEqual(self.run_cli(extra=("--tools", "fuji")), 0)
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assertIn("Saved 2/2 assessment results", self.stdout.getvalue())
+        self.assertEqual(self.open.call_count, 2)
+        for call, row in zip(self.open.call_args_list, self.manifest()):
+            self.assertEqual(urlsplit(call.args[0].full_url).path, "/fuji/api/v1/evaluate")
+            directory = self.output / row["directory"]
+            self.assertEqual([path.name for path in directory.iterdir()], ["fuji.json"])
+
+    def test_multiple_tool_selections_run_in_order_and_duplicates_run_once(self):
+        self.input.write_text(FIRST, encoding="utf-8")
+        del os.environ["FUJI_PASSWORD"]
+        self.open.side_effect = [HTTPError("https://enough.example", 502, "Bad Gateway", {}, io.BytesIO()),
+                                 reply(native_bodies(FIRST)["fair-checker.jsonld"])]
+
+        self.assertEqual(self.run_cli(extra=("--tools", "fair-enough", "fair-checker", "fair-enough")), 1)
+        self.assertEqual([urlsplit(call.args[0].full_url).path for call in self.open.call_args_list],
+                         ["/evaluations", "/api/check/metrics_all"])
+        self.assertIn("Saved 1/2 assessment results", self.stdout.getvalue())
+        self.assertEqual(self.stderr.getvalue().split()[0], "fair-enough")
+        self.assertEqual(len(self.stderr.getvalue().splitlines()), 1)
+
+    def test_unknown_tool_is_rejected_before_assessing(self):
+        self.input.write_text(FIRST, encoding="utf-8")
+        with self.assertRaises(SystemExit) as exc:
+            self.run_cli(extra=("--tools", "unsupported"))
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("invalid choice: 'unsupported'", self.stderr.getvalue())
+        self.open.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_nonempty_output_is_never_overwritten(self):
         self.input.write_text(FIRST, encoding="utf-8")
